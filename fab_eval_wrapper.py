@@ -26,6 +26,7 @@ Usage:
 """
 
 import argparse
+import asyncio
 import json
 import time
 from collections import Counter
@@ -36,13 +37,14 @@ import pandas as pd
 from dotenv import load_dotenv
 from anthropic import Anthropic
 
-# This import assumes you're running from inside the cloned finance-agent repo
-# (or have it installed via `uv pip install -e .`). The function signature may
-# have drifted — check finance_agent/get_agent.py and adjust accordingly.
+# Requires the finance-agent package to be installed:
+#   cd finance-agent && uv pip install -e .
 try:
-    from finance_agent import get_agent, Parameters
+    from finance_agent import INSTRUCTIONS_PROMPT, Parameters, get_agent
+    from model_library.base import LLMConfig
+    from model_library.base.input import TextInput
 except ImportError:
-    print("ERROR: Run this from inside the finance-agent repo, or install it:")
+    print("ERROR: finance-agent and/or model-library not installed.")
     print("  cd finance-agent && uv pip install -e .")
     raise
 
@@ -223,43 +225,47 @@ def grade_criterion_mode3(
 # Running the agent
 # ---------------------------------------------------------------------------
 
-def run_agent_on_question(
+async def run_agent_on_question(
     agent_model: str,
     question: str,
+    question_id: str,
+    max_turns: int = 50,
+    max_tokens: int = 32000,
+    temperature: float = 0.0,
 ) -> tuple[str, int, float]:
     """
     Invoke the finance-agent harness on a single question.
-    Returns (submitted_answer, num_tool_calls, duration_seconds).
+    Returns (submitted_answer, total_turns, duration_seconds).
 
-    NOTE: The exact API here depends on the current finance-agent codebase.
-    Read finance_agent/get_agent.py to confirm the Parameters fields and
-    the get_agent return signature. Adjust this function accordingly.
+    Mirrors how finance_agent.run_agent.run_tests_parallel instantiates the
+    agent: Parameters takes model_name + llm_config, the question is wrapped
+    in INSTRUCTIONS_PROMPT, and agent.run is awaited with a TextInput.
     """
     start = time.time()
 
     params = Parameters(
-        model=agent_model,
-        # Other Parameters fields may include: max_tool_calls, temperature,
-        # tool_allowlist, etc. — check the dataclass definition.
+        model_name=agent_model,
+        max_turns=max_turns,
+        llm_config=LLMConfig(max_tokens=max_tokens, temperature=temperature),
     )
     agent = get_agent(params)
-    result = agent.run(question)  # or similar — adjust to actual API
+    prompt = INSTRUCTIONS_PROMPT.format(question=question)
+    result = await agent.run([TextInput(text=prompt)], question_id=question_id)
 
     duration = time.time() - start
 
-    # Extract the submitted answer and tool-call count from the result.
-    # Shape depends on the harness; typical fields:
-    answer = getattr(result, "final_answer", str(result))
-    tool_calls = getattr(result, "num_tool_calls", 0)
+    answer = result.final_answer or ""
+    if not result.success and result.final_error:
+        answer = answer or f"[AGENT ERROR: {result.final_error.type}] {result.final_error.message}"
 
-    return answer, tool_calls, duration
+    return answer, result.total_turns, duration
 
 
 # ---------------------------------------------------------------------------
 # Main loop
 # ---------------------------------------------------------------------------
 
-def evaluate(
+async def evaluate(
     csv_path: Path,
     agent_model: str,
     judge_model: str,
@@ -281,14 +287,14 @@ def evaluate(
 
         # ---- Run agent ----
         try:
-            answer, tool_calls, duration = run_agent_on_question(
-                agent_model, q.question
+            answer, turns, duration = await run_agent_on_question(
+                agent_model, q.question, question_id=f"q{i:03d}"
             )
         except Exception as e:
             print(f"  Agent failed: {e}")
-            answer, tool_calls, duration = f"[AGENT ERROR: {e}]", 0, 0.0
+            answer, turns, duration = f"[AGENT ERROR: {e}]", 0, 0.0
 
-        print(f"  Agent done: {tool_calls} tool calls in {duration:.1f}s")
+        print(f"  Agent done: {turns} turns in {duration:.1f}s")
 
         # ---- Grade ----
         criterion_results = []
@@ -302,7 +308,7 @@ def evaluate(
         qr = QuestionResult(
             question=q,
             agent_answer=answer,
-            agent_tool_calls=tool_calls,
+            agent_tool_calls=turns,
             agent_duration_sec=duration,
             agent_cost_usd=None,  # wire up if the harness reports it
             criterion_results=criterion_results,
@@ -400,10 +406,12 @@ if __name__ == "__main__":
                         help="Run only the first N questions (for smoke testing)")
     args = parser.parse_args()
 
-    evaluate(
-        csv_path=args.csv,
-        agent_model=args.agent_model,
-        judge_model=args.judge_model,
-        output_dir=args.output_dir,
-        limit=args.limit,
+    asyncio.run(
+        evaluate(
+            csv_path=args.csv,
+            agent_model=args.agent_model,
+            judge_model=args.judge_model,
+            output_dir=args.output_dir,
+            limit=args.limit,
+        )
     )
